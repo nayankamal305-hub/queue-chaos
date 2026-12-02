@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Aggregate queue-chaos result files into a table with 95% confidence intervals.
 
-Usage: python3 report.py [results_dir ...]     (default: every results*/ directory)
+Usage: python3 report.py [--csv PATH] [results_dir ...]     (default: every results*/ directory)
+
+--csv PATH also writes the table to PATH as CSV: same columns and order as the
+Markdown table, with each confidence interval as two columns (<class>_low,
+<class>_high) holding plain numbers instead of the formatted "pct [lo-hi]" string.
 
 Rows are grouped by (queue, backend, mode, fault). Each failure class is reported as
 jobs_affected / jobs_total over all runs in the group, with a Wilson score interval.
 Treat it as descriptive: jobs within one run are not independent, so the
 interval is narrower than a per-run analysis would give.
 """
-import glob, json, math, os, re, sys
+import argparse, csv, glob, json, math, os, re, sys
 from collections import defaultdict
 
 CHECKER_VERSION = os.environ.get("CHECKER_VERSION", "0.3")  # e.g. CHECKER_VERSION=0.2 for the v0.2 table
@@ -31,7 +35,11 @@ def queue_name(cfg):
 
 
 def main():
-    dirs = sys.argv[1:] or sorted(d for d in glob.glob("results*") if "archive" not in d)
+    ap = argparse.ArgumentParser(description="Aggregate queue-chaos result files into a table.")
+    ap.add_argument("dirs", nargs="*", help="result directories (default: every results*/ directory)")
+    ap.add_argument("--csv", metavar="PATH", help="also write the table to PATH as CSV")
+    args = ap.parse_args()
+    dirs = args.dirs or sorted(d for d in glob.glob("results*") if "archive" not in d)
     groups = defaultdict(lambda: {"runs": 0, "jobs": 0, "exits": 0, "faults": 0, **{c: 0 for c in CLASSES}})
     for d in dirs:
         for f in glob.glob(os.path.join(d, "*.json")):
@@ -51,19 +59,32 @@ def main():
             for c in CLASSES:
                 g[c] += len(res.get(c, []))
     hdr = ["queue", "backend", "mode", "fault", "runs", "faults/run", "jobs"] + CLASSES + ["worker_exits"]
-    print("| " + " | ".join(hdr) + " |")
-    print("|" + "---|" * len(hdr))
+    md_rows, csv_rows = [], []
     for key in sorted(groups):
         g = groups[key]
-        cells = []
+        md_cells, csv_cells = [], []
         for c in CLASSES:
             k, n = g[c], g["jobs"]
             lo, hi = wilson(k, n)
-            cells.append(f"{100*k/n:.1f}% [{100*lo:.1f}–{100*hi:.1f}]" if k else "0")
+            md_cells.append(f"{100*k/n:.1f}% [{100*lo:.1f}–{100*hi:.1f}]" if k else "0")
+            pct = 100 * k / n if n else 0.0
+            csv_cells += [f"{pct:.1f}", f"{100*lo:.1f}", f"{100*hi:.1f}"]
         q, b, m, f, sup = key
+        fault = f + (" (" + sup + ")" if sup else "")
         fpr = f"{g['faults']/g['runs']:.1f}" if CHECKER_VERSION >= "0.3" else "n/a"
-        print(f"| {q} | {b} | {m} | {f}{' (' + sup + ')' if sup else ''} | {g['runs']} | {fpr} | {g['jobs']} | "
-              + " | ".join(cells) + f" | {g['exits']} |")
+        fixed = [q, b, m, fault, str(g["runs"]), fpr, str(g["jobs"])]
+        md_rows.append(fixed + md_cells + [str(g["exits"])])
+        csv_rows.append(fixed + csv_cells + [str(g["exits"])])
+    if args.csv:
+        csv_hdr = hdr[:7] + [h for c in CLASSES for h in (c, f"{c}_low", f"{c}_high")] + hdr[-1:]
+        with open(args.csv, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(csv_hdr)
+            w.writerows(csv_rows)
+    print("| " + " | ".join(hdr) + " |")
+    print("|" + "---|" * len(hdr))
+    for row in md_rows:
+        print("| " + " | ".join(row) + " |")
 
 
 if __name__ == "__main__":
